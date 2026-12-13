@@ -18,6 +18,8 @@ const state = {
   },
   testSeries: [],
   selectedTestPoint: null,
+  skyImageFile: null,
+  skyImageUrl: null,
 };
 
 function getApiUrl(path) {
@@ -132,6 +134,90 @@ function setupInputListeners() {
       debouncedForecast();
     });
   });
+
+  const skyInput = document.getElementById('sky-image-input');
+  if (skyInput) {
+    skyInput.addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      setActiveSkyImage(file, file.name);
+    });
+  }
+}
+
+function setActiveSkyImage(fileOrBlob, labelText) {
+  if (state.skyImageUrl) URL.revokeObjectURL(state.skyImageUrl);
+  state.skyImageFile = fileOrBlob;
+  state.skyImageUrl = URL.createObjectURL(fileOrBlob);
+
+  const labelEl = document.getElementById('sky-file-label');
+  const clearBtn = document.getElementById('btn-clear-sky');
+  const rawImg = document.getElementById('mm-raw-preview');
+  if (labelEl) labelEl.textContent = labelText || 'sky_frame.png';
+  if (clearBtn) clearBtn.classList.remove('hidden');
+  if (rawImg) rawImg.src = state.skyImageUrl;
+
+  triggerForecast();
+}
+
+function clearSkyImage() {
+  if (state.skyImageUrl) URL.revokeObjectURL(state.skyImageUrl);
+  state.skyImageFile = null;
+  state.skyImageUrl = null;
+
+  const skyInput = document.getElementById('sky-image-input');
+  const labelEl = document.getElementById('sky-file-label');
+  const clearBtn = document.getElementById('btn-clear-sky');
+  const card = document.getElementById('multimodal-result-card');
+  if (skyInput) skyInput.value = '';
+  if (labelEl) labelEl.textContent = 'Upload sky-camera photo (PNG/JPG) or pick preset...';
+  if (clearBtn) clearBtn.classList.add('hidden');
+  if (card) card.classList.add('hidden');
+
+  triggerForecast();
+}
+
+function loadSyntheticSkySample(mode) {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+
+  // Sky background gradient
+  const grad = ctx.createRadialGradient(size * 0.5, size * 0.5, 4, size * 0.5, size * 0.5, size * 0.7);
+  if (mode === 'clear') {
+    grad.addColorStop(0, '#FFFDF0');
+    grad.addColorStop(0.22, '#BAE6FD');
+    grad.addColorStop(1, '#1D4ED8');
+  } else if (mode === 'cloud_edge') {
+    grad.addColorStop(0, '#E2E8F0');
+    grad.addColorStop(0.35, '#94A3B8');
+    grad.addColorStop(1, '#2563EB');
+  } else {
+    grad.addColorStop(0, '#64748B');
+    grad.addColorStop(0.5, '#475569');
+    grad.addColorStop(1, '#1E293B');
+  }
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  if (mode === 'cloud_edge') {
+    ctx.fillStyle = 'rgba(71, 85, 105, 0.88)';
+    ctx.beginPath();
+    ctx.arc(size * 0.48, size * 0.46, 30, 0, Math.PI * 2);
+    ctx.arc(size * 0.65, size * 0.52, 26, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (mode === 'storm') {
+    ctx.fillStyle = 'rgba(30, 41, 59, 0.78)';
+    ctx.beginPath();
+    ctx.arc(size * 0.5, size * 0.5, 52, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  canvas.toBlob((blob) => {
+    if (blob) setActiveSkyImage(blob, `sample_${mode}.png`);
+  }, 'image/png');
 }
 
 function formatDecimalHour(val) {
@@ -288,7 +374,7 @@ async function triggerForecast() {
   const features = getFormValues();
 
   try {
-    // 1. Run multi-model forecast
+    // 1. Run standard multi-model sensor forecast
     const predRes = await fetch(getApiUrl('/api/predict'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -296,27 +382,102 @@ async function triggerForecast() {
     });
     const predData = await predRes.json();
 
-    // 2. Run SHAP local explanation
-    const explainRes = await fetch(getApiUrl('/api/explain'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ features }),
-    });
-    const explainData = await explainRes.json();
+    if (state.skyImageFile) {
+      // 2a. Multimodal Sky-CNN + Telemetry Forward Ramp Inference
+      const formData = new FormData();
+      formData.append('image', state.skyImageFile, 'sky.png');
+      formData.append('features_json', JSON.stringify(features));
+      formData.append('model_name', 'multimodal');
 
-    renderPredictionHero(predData);
-    renderSHAPWaterfall(explainData);
+      const mmRes = await fetch(getApiUrl('/api/predict-multimodal'), {
+        method: 'POST',
+        body: formData,
+      });
+      if (!mmRes.ok) {
+        throw new Error(`Multimodal API HTTP ${mmRes.status}`);
+      }
+      const mmData = await mmRes.json();
+
+      // Overlay hero & ramp card with proactive multimodal forecast
+      const heroMerged = {
+        ...predData,
+        primary_prediction_w: mmData.primary_prediction_w,
+        ramp_analysis: mmData.forward_ramp_analysis,
+      };
+      renderPredictionHero(heroMerged, 'Multimodal Sky-CNN + XGBoost (t+1)');
+      renderMultimodalCard(mmData);
+      renderSHAPWaterfall(mmData.shap_explanation);
+    } else {
+      // 2b. Sensor-only SHAP local explanation
+      const mmCard = document.getElementById('multimodal-result-card');
+      if (mmCard) mmCard.classList.add('hidden');
+
+      const explainRes = await fetch(getApiUrl('/api/explain'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ features }),
+      });
+      const explainData = await explainRes.json();
+
+      renderPredictionHero(predData);
+      renderSHAPWaterfall(explainData);
+    }
   } catch (err) {
     console.error('Forecast request failed:', err);
+  }
+}
+
+function renderMultimodalCard(mmData) {
+  const card = document.getElementById('multimodal-result-card');
+  if (!card) return;
+  card.classList.remove('hidden');
+
+  const gradImg = document.getElementById('mm-gradcam-preview');
+  if (gradImg && mmData.gradcam_overlay_b64) {
+    gradImg.src = mmData.gradcam_overlay_b64;
+  }
+
+  const sky = mmData.sky_metrics || {};
+  const cloudCover = document.getElementById('mm-cloud-cover');
+  const circum = document.getElementById('mm-circumsolar');
+  const rampProb = document.getElementById('mm-ramp-prob');
+  const cnnCompare = document.getElementById('mm-cnn-compare');
+  const badge = document.getElementById('mm-training-badge');
+
+  if (cloudCover) cloudCover.textContent = `${((sky.Sky_Cloud_Cover || 0) * 100).toFixed(1)} %`;
+  if (circum) circum.textContent = `${((sky.Sky_Circumsolar_Occlusion || 0) * 100).toFixed(1)} %`;
+
+  const pDown = mmData.forward_ramp_analysis?.ramp_down_probability ?? 0;
+  if (rampProb) rampProb.textContent = `${(pDown * 100).toFixed(1)} %`;
+
+  const cnnVal = mmData.multimodal_predictions?.['PyTorch Sky-CNN + Telemetry'];
+  if (cnnCompare) {
+    cnnCompare.textContent = cnnVal !== undefined
+      ? `${cnnVal.toFixed(2)} vs ${mmData.sensor_only_prediction_w.toFixed(2)} W`
+      : `${mmData.primary_prediction_w.toFixed(2)} W`;
+  }
+  if (badge) {
+    const mode = mmData.training_mode || '';
+    if (mode === 'real_paired_dataset') {
+      badge.textContent = 'Real Paired Sky Model';
+    } else if (mode.startsWith('real_hf_coupled:')) {
+      badge.textContent = 'Real HF Sky + Telemetry Fusion';
+    } else {
+      badge.textContent = 'Physics-Calibrated Sky Fusion';
+    }
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // RENDER HERO FORECAST & MULTI-MODEL PILLS
 // ─────────────────────────────────────────────────────────────────────────────
-function renderPredictionHero(data) {
+function renderPredictionHero(data, overrideModelLabel = null) {
   const heroWatts = document.getElementById('hero-forecast-watts');
   if (heroWatts) heroWatts.textContent = data.primary_prediction_w.toFixed(2);
+  const heroModelName = document.getElementById('hero-model-name');
+  if (heroModelName) {
+    heroModelName.textContent = overrideModelLabel || data.champion_model || 'XGBoost (Champion Model)';
+  }
 
   // Multi-model pills
   const mm = data.multi_model_predictions || {};

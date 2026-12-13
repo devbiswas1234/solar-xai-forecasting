@@ -4,13 +4,40 @@ model_service.py — Model loading, inference pipeline, SHAP explanation engine,
 
 import os
 import sys
+import json
 import numpy as np
 import pandas as pd
 import joblib
 import torch
 import shap
+from PIL import Image
 
 from typing import Dict, List, Any, Optional, Tuple
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+for _cand_root in (PROJECT_ROOT, os.path.join(PROJECT_ROOT, "solar-xai-forecasting")):
+    if os.path.isdir(os.path.join(_cand_root, "src")) and _cand_root not in sys.path:
+        sys.path.insert(0, _cand_root)
+
+try:
+    from src.multimodal_sky import (
+        MultimodalSolarNet,
+        SKY_FEATURE_NAMES,
+        extract_sky_features,
+        preprocess_sky_tensor,
+        compute_gradcam_overlay,
+    )
+    MULTIMODAL_AVAILABLE = True
+except Exception as _mm_err:
+    print(f"[ModelService] Warning: multimodal_sky import failed: {_mm_err}")
+    SKY_FEATURE_NAMES = [
+        "Sky_Cloud_Cover",
+        "Sky_Circumsolar_Occlusion",
+        "Sky_Brightness_Index",
+        "Sky_Cloud_Opacity",
+        "Sky_Occlusion_Risk",
+    ]
+    MULTIMODAL_AVAILABLE = False
 
 # Human-readable labels and descriptions for all 19 model features
 FEATURE_METADATA = {
@@ -130,6 +157,14 @@ FEATURE_METADATA = {
     },
 }
 
+SKY_FEATURE_METADATA = {
+    "Sky_Cloud_Cover": {"label": "Sky Cloud Cover", "category": "Sky Vision", "unit": "ratio"},
+    "Sky_Circumsolar_Occlusion": {"label": "Circumsolar Cloud", "category": "Sky Vision", "unit": "ratio"},
+    "Sky_Brightness_Index": {"label": "Sky Brightness", "category": "Sky Vision", "unit": "ratio"},
+    "Sky_Cloud_Opacity": {"label": "Cloud Opacity", "category": "Sky Vision", "unit": "ratio"},
+    "Sky_Occlusion_Risk": {"label": "Sun Occlusion Risk", "category": "Sky Vision", "unit": "ratio"},
+}
+
 FEATURE_ORDER = list(FEATURE_METADATA.keys())
 RAMP_THRESHOLD_W = 3.98  # 90th percentile threshold from research paper
 
@@ -180,6 +215,10 @@ class ModelService:
         self.lstm_model = None
         self.scaler = None
         self.explainer = None
+        self.mm_net = None
+        self.mm_xgb_model = None
+        self.mm_explainer = None
+        self.mm_metadata = {}
         self.metrics_df = None
         self.ramp_report_df = None
         self.test_X = None
@@ -228,6 +267,35 @@ class ModelService:
                 print("[ModelService] Loaded PyTorch LSTM Forecaster.")
             except Exception as e:
                 print(f"[ModelService] Warning: Could not load LSTM weights: {e}")
+
+        # 4b. Multimodal Sky CNN + XGBoost Fusion
+        if MULTIMODAL_AVAILABLE:
+            mm_net_path = os.path.join(self.models_dir, "multimodal_sky_net.pth")
+            if os.path.exists(mm_net_path):
+                try:
+                    self.mm_net = MultimodalSolarNet(tabular_dim=len(FEATURE_ORDER))
+                    self.mm_net.load_state_dict(torch.load(mm_net_path, map_location="cpu"))
+                    self.mm_net.eval()
+                    print("[ModelService] Loaded PyTorch MultimodalSkyNet.")
+                except Exception as e:
+                    print(f"[ModelService] Warning: Could not load MultimodalSkyNet: {e}")
+
+            mm_xgb_path = os.path.join(self.models_dir, "xgboost_multimodal.pkl")
+            if os.path.exists(mm_xgb_path):
+                try:
+                    self.mm_xgb_model = joblib.load(mm_xgb_path)
+                    self.mm_explainer = shap.TreeExplainer(self.mm_xgb_model)
+                    print("[ModelService] Loaded Multimodal XGBoost + TreeExplainer.")
+                except Exception as e:
+                    print(f"[ModelService] Warning: Could not load Multimodal XGBoost: {e}")
+
+            mm_meta_path = os.path.join(self.models_dir, "multimodal_metadata.json")
+            if os.path.exists(mm_meta_path):
+                try:
+                    with open(mm_meta_path, "r", encoding="utf-8") as f:
+                        self.mm_metadata = json.load(f)
+                except Exception:
+                    pass
 
         # 5. Metrics & Reports
         metrics_path = os.path.join(self.results_dir, "final_model_metrics.csv")
@@ -381,47 +449,7 @@ class ModelService:
         # Ramp analysis relative to t-1
         pwr_lag1 = feature_dict["Power_Output_lag1"]
         delta_w = round(primary_val - pwr_lag1, 3)
-        abs_delta = abs(delta_w)
-        is_critical = abs_delta >= RAMP_THRESHOLD_W
-
-        if delta_w > 0.5:
-            direction = "SURGE" if is_critical else "RAMP_UP"
-        elif delta_w < -0.5:
-            direction = "DROP" if is_critical else "RAMP_DOWN"
-        else:
-            direction = "STABLE"
-
-        if is_critical:
-            alert_level = "CRITICAL"
-            if direction == "DROP":
-                recommendation = (
-                    f"CRITICAL RAMP-DOWN DETECTED (-{abs_delta:.2f} W). Severe solar drop likely caused by cloud transient. "
-                    "Action: Dispatch fast-start spinning reserves and trigger battery storage (BESS) discharge."
-                )
-            else:
-                recommendation = (
-                    f"CRITICAL RAMP-UP DETECTED (+{abs_delta:.2f} W). Rapid solar surge. "
-                    "Action: Activate inverter ramp-rate limiting or route surplus generation to battery charging."
-                )
-        elif abs_delta >= 2.0:
-            alert_level = "MODERATE"
-            recommendation = (
-                f"Moderate generation rate change ({delta_w:+.2f} W). "
-                "Normal automated generation control (AGC) will buffer the fluctuation."
-            )
-        else:
-            alert_level = "NORMAL"
-            recommendation = "Stable solar output within standard grid power envelope. No reserve intervention required."
-
-        ramp_result = {
-            "delta_w": delta_w,
-            "abs_delta_w": abs_delta,
-            "threshold_w": RAMP_THRESHOLD_W,
-            "is_critical": is_critical,
-            "direction": direction,
-            "alert_level": alert_level,
-            "recommendation": recommendation,
-        }
+        ramp_result = self._classify_ramp(delta_w)
 
         return {
             "champion_model": champion_label,
@@ -439,25 +467,62 @@ class ModelService:
             "feature_vector": {k: round(v, 4) for k, v in feature_dict.items()},
         }
 
-    def explain(self, raw_features: Any) -> Dict[str, Any]:
-        """Computes local SHAP explanation for the provided input state using TreeExplainer."""
-        if self.explainer is None:
-            if self.xgb_model is None:
-                raise RuntimeError("XGBoost model not loaded.")
-            self.explainer = shap.TreeExplainer(self.xgb_model)
+    def _classify_ramp(self, delta_w: float, is_forward: bool = False) -> Dict[str, Any]:
+        """Classify ramp magnitude and generate operational grid dispatch recommendation."""
+        abs_delta = round(abs(delta_w), 3)
+        is_critical = abs_delta >= RAMP_THRESHOLD_W
 
-        X_df, _ = self.build_feature_vector(raw_features)
-        shap_vals = self.explainer.shap_values(X_df)[0]
-        base_val = self.explainer.expected_value
-        if isinstance(base_val, np.ndarray):
-            base_val = float(base_val[0])
+        if delta_w > 0.5:
+            direction = "SURGE" if is_critical else "RAMP_UP"
+        elif delta_w < -0.5:
+            direction = "DROP" if is_critical else "RAMP_DOWN"
         else:
-            base_val = float(base_val)
+            direction = "STABLE"
 
-        pred_val = float(self.xgb_model.predict(X_df)[0])
+        prefix = "PROACTIVE SKY-CAM ALERT: " if is_forward else ""
+        if is_critical:
+            alert_level = "CRITICAL"
+            if direction == "DROP":
+                recommendation = (
+                    f"{prefix}CRITICAL RAMP-DOWN DETECTED (-{abs_delta:.2f} W). Severe solar drop likely caused by cloud transient. "
+                    "Action: Dispatch fast-start spinning reserves and trigger battery storage (BESS) discharge."
+                )
+            else:
+                recommendation = (
+                    f"{prefix}CRITICAL RAMP-UP DETECTED (+{abs_delta:.2f} W). Rapid solar surge. "
+                    "Action: Activate inverter ramp-rate limiting or route surplus generation to battery charging."
+                )
+        elif abs_delta >= 2.0:
+            alert_level = "MODERATE"
+            recommendation = (
+                f"{prefix}Moderate generation rate change ({delta_w:+.2f} W). "
+                "Normal automated generation control (AGC) will buffer the fluctuation."
+            )
+        else:
+            alert_level = "NORMAL"
+            recommendation = "Stable solar output within standard grid power envelope. No reserve intervention required."
 
+        return {
+            "delta_w": round(delta_w, 3),
+            "abs_delta_w": abs_delta,
+            "threshold_w": RAMP_THRESHOLD_W,
+            "is_critical": is_critical,
+            "direction": direction,
+            "alert_level": alert_level,
+            "recommendation": recommendation,
+        }
+
+    def _format_shap_response(
+        self,
+        X_df: pd.DataFrame,
+        shap_vals: np.ndarray,
+        base_val: float,
+        pred_val: float,
+    ) -> Dict[str, Any]:
+        """Format raw SHAP values into sorted positive/negative contribution lists."""
+        merged_meta = {**FEATURE_METADATA, **SKY_FEATURE_METADATA}
         contributions = []
-        for feat_name, shap_v in zip(FEATURE_ORDER, shap_vals):
+        for feat_name, shap_v in zip(X_df.columns, shap_vals):
             feat_val = float(X_df[feat_name].iloc[0])
             s_val = float(shap_v)
             abs_s = abs(s_val)
@@ -469,21 +534,17 @@ class ModelService:
             else:
                 direction = "neutral"
 
-            meta = FEATURE_METADATA.get(feat_name, {})
-            label = meta.get("label", feat_name)
-
+            meta = merged_meta.get(feat_name, {})
             contributions.append({
                 "feature": feat_name,
-                "feature_label": label,
+                "feature_label": meta.get("label", feat_name),
                 "feature_value": round(feat_val, 3),
                 "shap_value": round(s_val, 4),
                 "impact_direction": direction,
                 "abs_shap": round(abs_s, 4),
             })
 
-        # Sort contributions by absolute SHAP impact
         contributions.sort(key=lambda x: x["abs_shap"], reverse=True)
-
         top_pos = [c for c in contributions if c["impact_direction"] == "increases_forecast"]
         top_neg = [c for c in contributions if c["impact_direction"] == "decreases_forecast"]
 
@@ -494,6 +555,110 @@ class ModelService:
             "contributions": contributions,
             "top_positive": top_pos[:5],
             "top_negative": top_neg[:5],
+        }
+
+    def explain(self, raw_features: Any) -> Dict[str, Any]:
+        """Computes local SHAP explanation for the provided input state using TreeExplainer."""
+        if self.explainer is None:
+            if self.xgb_model is None:
+                raise RuntimeError("XGBoost model not loaded.")
+            self.explainer = shap.TreeExplainer(self.xgb_model)
+
+        X_df, _ = self.build_feature_vector(raw_features)
+        shap_vals = self.explainer.shap_values(X_df)[0]
+        base_val = self.explainer.expected_value
+        base_val = float(base_val[0]) if isinstance(base_val, np.ndarray) else float(base_val)
+        pred_val = float(self.xgb_model.predict(X_df)[0])
+        return self._format_shap_response(X_df, shap_vals, base_val, pred_val)
+
+    def predict_multimodal(
+        self,
+        raw_features: Any,
+        pil_img: Image.Image,
+        selected_model: str = "multimodal",
+    ) -> Dict[str, Any]:
+        """
+        Fuse sky/cloud-camera visual features with 19 sensor telemetry inputs
+        for forward ramp forecasting, Grad-CAM spatial saliency, and joint TreeSHAP attribution.
+        """
+        if not MULTIMODAL_AVAILABLE:
+            raise RuntimeError("Multimodal vision pipeline is unavailable.")
+
+        X_df, feature_dict = self.build_feature_vector(raw_features)
+        sky_metrics = extract_sky_features(pil_img)
+
+        sensor_xgb = float(self.xgb_model.predict(X_df)[0]) if self.xgb_model is not None else 0.0
+        sensor_xgb = max(0.0, round(sensor_xgb, 3))
+
+        img_tensor = preprocess_sky_tensor(pil_img)
+        if self.scaler is not None:
+            tab_sc = self.scaler.transform(X_df).astype(np.float32)
+        else:
+            tab_sc = X_df.values.astype(np.float32)
+        tab_tensor = torch.from_numpy(tab_sc)
+
+        mm_predictions: Dict[str, float] = {"Sensor-Only XGBoost": sensor_xgb}
+
+        # 1. Two-branch PyTorch MultimodalSolarNet forward pass + Grad-CAM
+        cnn_ramp_prob = float(sky_metrics["Sky_Occlusion_Risk"])
+        gradcam_b64 = ""
+        if self.mm_net is not None:
+            with torch.no_grad():
+                p_nn, r_logit, _ = self.mm_net(img_tensor, tab_tensor)
+                cnn_power = max(0.0, round(float(p_nn.item()), 3))
+                cnn_ramp_prob = round(float(torch.sigmoid(r_logit).item()), 4)
+            mm_predictions["PyTorch Sky-CNN + Telemetry"] = cnn_power
+            gradcam_b64 = compute_gradcam_overlay(self.mm_net, img_tensor, tab_tensor, pil_img)
+
+        # 2. Multimodal XGBoost (19 Telemetry + 5 Sky Vision Features) + TreeSHAP
+        X_mm = pd.concat(
+            [X_df.reset_index(drop=True), pd.DataFrame([sky_metrics])[SKY_FEATURE_NAMES]],
+            axis=1,
+        )
+        mm_xgb_power = sensor_xgb
+        if self.mm_xgb_model is not None:
+            mm_xgb_power = max(0.0, round(float(self.mm_xgb_model.predict(X_mm)[0]), 3))
+            mm_predictions["Multimodal XGBoost (24-feat)"] = mm_xgb_power
+
+        if self.mm_explainer is not None and self.mm_xgb_model is not None:
+            shap_vals = self.mm_explainer.shap_values(X_mm)[0]
+            base_val = self.mm_explainer.expected_value
+            base_val = float(base_val[0]) if isinstance(base_val, np.ndarray) else float(base_val)
+            shap_exp = self._format_shap_response(X_mm, shap_vals, base_val, mm_xgb_power)
+        else:
+            shap_exp = self.explain(raw_features)
+
+        if selected_model == "cnn" and "PyTorch Sky-CNN + Telemetry" in mm_predictions:
+            primary_val = mm_predictions["PyTorch Sky-CNN + Telemetry"]
+        elif "Multimodal XGBoost (24-feat)" in mm_predictions:
+            primary_val = mm_xgb_power
+        else:
+            primary_val = mm_predictions.get("PyTorch Sky-CNN + Telemetry", sensor_xgb)
+
+        # Compare forward prediction against current sensor estimate to detect approaching ramp
+        ref_power = feature_dict["Power_Output_lag1"] if abs(sensor_xgb - feature_dict["Power_Output_lag1"]) < 1.5 else sensor_xgb
+        forward_delta = round(primary_val - ref_power, 3)
+        ramp_result = self._classify_ramp(forward_delta, is_forward=True)
+        ramp_result["ramp_down_probability"] = round(cnn_ramp_prob, 4)
+
+        if cnn_ramp_prob >= 0.65 and not ramp_result["is_critical"]:
+            ramp_result["alert_level"] = "CRITICAL"
+            ramp_result["is_critical"] = True
+            ramp_result["direction"] = "DROP"
+            ramp_result["recommendation"] = (
+                f"PROACTIVE SKY-CAM ALERT: Approaching cloud occlusion detected (P(ramp-down)={cnn_ramp_prob:.0%}, "
+                f"circumsolar cloud={sky_metrics['Sky_Circumsolar_Occlusion']:.0%}). Pre-arm spinning reserves / BESS."
+            )
+
+        return {
+            "training_mode": self.mm_metadata.get("training_mode", "physics_calibrated_synthetic_sky"),
+            "primary_prediction_w": primary_val,
+            "sensor_only_prediction_w": sensor_xgb,
+            "multimodal_predictions": mm_predictions,
+            "sky_metrics": sky_metrics,
+            "forward_ramp_analysis": ramp_result,
+            "gradcam_overlay_b64": gradcam_b64,
+            "shap_explanation": shap_exp,
         }
 
     def get_model_metrics(self) -> List[Dict[str, Any]]:

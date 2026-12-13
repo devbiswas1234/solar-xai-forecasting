@@ -17,5 +17,4 @@ __pycache__/
 *.swp
 *.swo
 models/random_forest_final.pkl
-
-models/random_forest_final.pkl
+data/

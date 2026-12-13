@@ -10,12 +10,14 @@ import tempfile
 os.environ["MPLCONFIGDIR"] = os.path.join(tempfile.gettempdir(), "matplotlib_solar")
 
 from typing import List, Dict, Any, Optional
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 import pandas as pd
 import io
+import json
+from PIL import Image, UnidentifiedImageError
 
 from .schemas import (
     SolarInputFeatures,
@@ -25,6 +27,7 @@ from .schemas import (
     ExplainResponse,
     BatchPredictRequest,
     BatchPredictResponse,
+    MultimodalPredictionResponse,
 )
 from .model_service import ModelService, FEATURE_METADATA, FEATURE_ORDER, RAMP_THRESHOLD_W
 
@@ -84,6 +87,8 @@ def get_system_status():
             "random_forest": model_service.rf_model is not None,
             "linear_regression": model_service.lr_model is not None,
             "lstm": model_service.lstm_model is not None,
+            "multimodal_cnn": model_service.mm_net is not None,
+            "multimodal_xgboost": model_service.mm_xgb_model is not None,
         },
         "shap_explainer_ready": model_service.explainer is not None,
         "test_dataset_loaded": model_service.test_X is not None,
@@ -124,6 +129,48 @@ def explain_solar_prediction(payload: ExplainRequest):
         return explanation
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"SHAP explanation error: {str(e)}")
+
+
+MAX_SKY_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB limit
+
+
+@app.post(
+    "/api/predict-multimodal",
+    response_model=MultimodalPredictionResponse,
+    summary="Multimodal Sky-Image + Telemetry Forward Ramp Forecast",
+)
+def predict_multimodal(
+    image: UploadFile = File(..., description="RGB sky/cloud-cam image (PNG/JPEG/WEBP)"),
+    features_json: str = Form("{}", description="JSON matching SolarInputFeatures"),
+    model_name: str = Form("multimodal"),
+):
+    raw_bytes = image.file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded sky image is empty.")
+    if len(raw_bytes) > MAX_SKY_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Sky image exceeds 5 MB upload limit.")
+
+    try:
+        pil_img = Image.open(io.BytesIO(raw_bytes))
+        pil_img.verify()
+        pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    except (UnidentifiedImageError, Exception) as e:
+        raise HTTPException(status_code=400, detail=f"Invalid image file: {str(e)}")
+
+    try:
+        parsed = json.loads(features_json) if features_json.strip() else {}
+        if not isinstance(parsed, dict):
+            raise ValueError("features_json must be a JSON object.")
+        if "pyranometer" not in parsed:
+            parsed["pyranometer"] = 500.0
+        features_obj = SolarInputFeatures(**parsed)
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"Invalid telemetry JSON: {str(e)}")
+
+    try:
+        return model_service.predict_multimodal(features_obj, pil_img, selected_model=model_name)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Multimodal inference error: {str(e)}")
 
 
 @app.get("/api/metrics", summary="Model Comparison Performance Metrics")

@@ -102,3 +102,14 @@ class PresetScenario(BaseModel):
     category: str
     description: str
     features: Dict[str, Any]
+
+
+class MultimodalPredictionResponse(BaseModel):
+    training_mode: str
+    primary_prediction_w: float
+    sensor_only_prediction_w: float
+    multimodal_predictions: Dict[str, float]
+    sky_metrics: Dict[str, float]
+    forward_ramp_analysis: Dict[str, Any]
+    gradcam_overlay_b64: str
+    shap_explanation: Dict[str, Any]

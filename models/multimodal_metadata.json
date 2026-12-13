@@ -1,0 +1,25 @@
+{
+  "training_mode": "real_hf_coupled:sagecontinuum/solarirradiancedataset",
+  "target": "forward_power_t_plus_1_W",
+  "sky_features": [
+    "Sky_Cloud_Cover",
+    "Sky_Circumsolar_Occlusion",
+    "Sky_Brightness_Index",
+    "Sky_Cloud_Opacity",
+    "Sky_Occlusion_Risk"
+  ],
+  "n_train": 4437,
+  "n_val": 951,
+  "n_test": 960,
+  "multimodal_cnn_metrics": {
+    "forward_r2": 0.6849,
+    "forward_mae_w": 1.7311,
+    "ramp_precision": 0.1437,
+    "ramp_recall": 0.5349,
+    "ramp_f1": 0.2266
+  },
+  "multimodal_xgboost_metrics": {
+    "forward_r2": 0.7104,
+    "forward_mae_w": 1.5711
+  }
+}
