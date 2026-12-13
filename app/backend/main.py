@@ -76,6 +76,22 @@ def serve_index():
     return {"message": "Solar Forecasting & XAI API is running. Access /docs for interactive documentation."}
 
 
+@app.get("/app.js", include_in_schema=False)
+def serve_app_js():
+    js_path = os.path.join(FRONTEND_DIR, "app.js")
+    if os.path.exists(js_path):
+        return FileResponse(js_path, media_type="application/javascript")
+    raise HTTPException(status_code=404, detail="app.js not found")
+
+
+@app.get("/styles.css", include_in_schema=False)
+def serve_styles_css():
+    css_path = os.path.join(FRONTEND_DIR, "styles.css")
+    if os.path.exists(css_path):
+        return FileResponse(css_path, media_type="text/css")
+    raise HTTPException(status_code=404, detail="styles.css not found")
+
+
 # ── System Health & Metadata ────────────────────────────────────────────────
 @app.get("/api/status", summary="System Health & Active Models")
 def get_system_status():
